@@ -1,0 +1,21 @@
+# À copier dans /etc/sonde-suricata.conf (root, chmod 600).
+
+# Interface qui reçoit la copie du trafic (port mirroring). Sans adresse IP,
+# différente de celle qui sert à administrer la VM. Voir : ip -br link
+CAPTURE_IF=""
+
+# Réseaux internes à protéger
+HOME_NET="[192.168.0.0/16,10.0.0.0/8,172.16.0.0/12]"
+
+# Serveur Wazuh (IP ou nom)
+WAZUH_MANAGER=""
+
+# Version de l'agent, 4.x : égale ou inférieure à celle du serveur.
+# Sur le serveur Wazuh : /var/ossec/bin/wazuh-control info
+WAZUH_AGENT_VERSION=""
+
+# Facultatif : nom de l'agent (défaut : nom de la machine), groupe existant,
+# mot de passe d'enrôlement si le serveur en exige un
+WAZUH_AGENT_NAME=""
+WAZUH_AGENT_GROUP=""
+WAZUH_REGISTRATION_PASSWORD=''
