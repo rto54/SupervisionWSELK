@@ -1,112 +1,107 @@
-# 🛡️ VM Proxmox – Supervision Wazuh + Suricata + ELK
+# Sonde Suricata + agent Wazuh
 
-## 📦 Description
+Installe une sonde réseau passive (IDS) dans une petite VM Proxmox. Suricata analyse une copie du trafic, et l'agent Wazuh transmet ses alertes à un serveur Wazuh **déjà en place**.
 
-Cette machine virtuelle Proxmox centralise la supervision réseau et système avec :
-- **Wazuh** (HIDS)
-- **Suricata** (IDS réseau)
-- **Elasticsearch + Kibana** (stockage & visualisation)
-- **Filebeat** (collecte de logs)
+```text
+switch (port mirroring) -> carte réseau dédiée -> vmbr9 -> VM : Suricata -> eve.json -> agent Wazuh -> serveur Wazuh
+```
 
----
+Ce dépôt n'installe ni le serveur Wazuh, ni Elasticsearch, ni Kibana : le tableau de bord de Wazuh suffit.
 
-## ⚙️ Configuration recommandée (Proxmox)
+## Est-ce utile chez vous ?
 
-- **VMID** : 9000
-- **CPU** : 4 vCores
-- **RAM** : 16 Go
-- **Disque** : 150 Go (SCSI, local-lvm)
-- **Réseau** : virtio, bridge `vmbr0`
+- **Oui**, pour voir le trafic entre machines d'un même VLAN, que la passerelle ne voit pas.
+- **Non**, si l'IDS de la passerelle couvre déjà ce qui vous intéresse (Internet et inter-VLAN).
 
----
+La sonde ne voit que ce que le switch lui copie. Le trafic entre deux VMs d'un même nœud et d'un même bridge ne passe pas par le switch : il lui échappe. Elle détecte, elle ne bloque rien.
 
-## 📁 Fichier Proxmox
+## Prérequis
 
-Copier le fichier `9000.conf` vers :
+- Un switch qui gère le port mirroring.
+- Sur le nœud Proxmox, **un port réseau physique libre**, réservé à la capture.
+- Un serveur Wazuh 4.x joignable depuis la VM sur les ports 1514/tcp et 1515/tcp.
+- Une VM Debian 12/13 ou Ubuntu 22.04/24.04 : 2 vCPU, 4 Go de RAM, 32 Go de disque pour commencer.
+
+## 1. Switch
+
+Activer le port mirroring : en source, le port à surveiller ; en destination, celui relié à la carte dédiée du nœud. Le port de destination ne sert plus à rien d'autre.
+
+## 2. Nœud Proxmox
+
+Dans `/etc/network/interfaces`, en remplaçant `enp2s0` par la carte dédiée. **Ne pas utiliser celle de `vmbr0`**, sous peine de perdre l'accès au nœud.
+
+```text
+auto enp2s0
+iface enp2s0 inet manual
+
+auto vmbr9
+iface vmbr9 inet manual
+    bridge-ports enp2s0
+    bridge-stp off
+    bridge-fd 0
+    bridge-ageing 0
+```
+
+`bridge-ageing 0` est indispensable : sans lui, le bridge apprend les adresses et ne transmet presque rien à la VM.
 
 ```bash
-/etc/pve/qemu-server/9000.conf
+ifreload -a
+qm set <VMID> --net1 virtio,bridge=vmbr9,firewall=0
 ```
 
-Puis démarrer la VM avec un ISO Debian 12.
+`net0` reste l'interface d'administration, sur `vmbr0`.
 
----
+Si la VM ne voit toujours rien, vérifier que le trafic arrive sur le nœud (`tcpdump -ni enp2s0`). Si oui, une alternative est de passer la carte directement à la VM (PCI passthrough).
 
-## 🧰 Installation de la stack
+## 3. Installation dans la VM
 
-1. Installer Debian 12 dans la VM
-2. Copier les scripts suivants :
-   - `install-elk-suricata.sh`
-   - `install-configure-wazuh-agent-linux.sh`
-   - `generate-kibana-report.sh`
-3. Exécuter :
+En root :
 
 ```bash
-chmod +x install-elk-suricata.sh
-sudo ./install-elk-suricata.sh
+apt install git
+git clone https://github.com/rto54/SupervisionWSELK /root/sonde-suricata
+cd /root/sonde-suricata
+ip -br link                                   # repérer l'interface de capture
+install -m 600 sonde-suricata.conf.example /etc/sonde-suricata.conf
+nano /etc/sonde-suricata.conf
+./install-sonde.sh
+./verifier-sonde.sh
 ```
 
-## 🧰 Déploiement Agent Wazuh (Linux)
+L'agent ne doit pas être plus récent que le serveur. Pour connaître la version du serveur, y lancer `/var/ossec/bin/wazuh-control info`.
 
+Pour modifier la configuration, éditer `/etc/sonde-suricata.conf` puis relancer `./install-sonde.sh`. Le serveur et la version d'un agent déjà installé ne sont pas modifiés.
+
+## 4. Voir les alertes
+
+Dans le tableau de bord Wazuh, filtrer sur `rule.groups: suricata`. Aucune configuration n'est nécessaire côté serveur.
+
+Wazuh classe ces alertes à un niveau bas par défaut. Pour être prévenu des plus graves, ajouter une règle locale sur `alert.severity`.
+
+## Ce que fait l'installation
+
+- Suricata en écoute seule, avec les règles Emerging Threats Open, mises à jour chaque nuit.
+- Seules les alertes sont écrites dans `eve.json`, pour ne pas saturer l'index de Wazuh.
+- Les réglages sont dans `/etc/suricata/sonde.yaml`. L'original est gardé dans `suricata.yaml.orig`.
+- Les règles trop bruyantes sur une copie de trafic sont désactivées dans `/etc/suricata/disable.conf`. Y ajouter le `sid` d'un faux positif, puis lancer `systemctl start sonde-regles`.
+- La version de l'agent Wazuh est figée (`apt-mark hold`).
+
+## Dépannage
+
+| Symptôme | Piste |
+|---|---|
+| `aucun paquet unicast` | Port mirroring du switch, `bridge-ageing 0`, `net1` sur le bon bridge |
+| `ne répond pas sur le port 1514` ou `1515` | Pare-feu entre la VM et le serveur Wazuh |
+| `agent non connecté` | `tail /var/ossec/logs/ossec.log` ; agent plus récent que le serveur, ou mot de passe d'enrôlement |
+| Aucune alerte | Normal sur un réseau calme. Vérifier que le nombre de règles actives n'est pas nul |
+
+## Désinstallation
 
 ```bash
-chmod +x install-elk-suricata.sh
-sudo ./install-elk-suricata.sh
+./uninstall-sonde.sh                # garde l'agent Wazuh
+./uninstall-sonde.sh --avec-agent   # supprime aussi l'agent
 ```
 
----
+## État des tests
 
-## 🌐 Accès Kibana
-
-Ouvrir dans un navigateur :
-
-```
-http://<IP_VM>:5601
-```
-
----
-
-## 🗂️ Import du Dashboard Fusionné
-
-Depuis Kibana :
-1. Aller dans **Stack Management > Saved Objects**
-2. Cliquer sur **Import**
-3. Sélectionner le fichier : `kibana-dashboard-suricata-wazuh.ndjson`
-
----
-
-## 📤 Génération de rapport PDF
-
-Configurer et lancer :
-
-```bash
-chmod +x generate-kibana-report.sh
-./generate-kibana-report.sh
-```
-
-Modifiez le script pour insérer vos identifiants SMTP Gmail.
-
----
-
-## 🧹 Désinstallation
-
-```bash
-chmod +x uninstall-elk-suricata.sh
-sudo ./uninstall-elk-suricata.sh
-```
-
----
-
-## ✅ Astuce : Automatisation via Cron
-
-Pour exécuter un rapport chaque jour à 8h :
-
-```bash
-crontab -e
-```
-
-Ajouter :
-
-```bash
-0 8 * * * /chemin/generate-kibana-report.sh
-```
+Testé avec Suricata 7.0.3 sur Ubuntu 24.04 : configuration, capture sur une interface dédiée, trafic avec VLAN, détection, rechargement des règles. **Pas encore testé :** l'enrôlement réel de l'agent Wazuh, le téléchargement des règles et un vrai port mirroring.
